@@ -161,6 +161,15 @@ class Result_MacroOK(object):
     name = 'Macro OK'
 
 
+class Result_NotAnalysable(object):
+    # A project that cannot be handled in conditional-coexistence mode
+    # (e.g. it contains #Const or unsupported #If expressions). Exit code 3
+    # sits between Macro OK (2) and the generic ERROR (10).
+    exit_code = 3
+    color = 'yellow'
+    name = 'NOT ANALYSABLE'
+
+
 class Result_Error(object):
     exit_code = 10
     color = 'yellow'
@@ -225,6 +234,101 @@ class MacroRaptor(object):
         return flags
 
 
+# === CONDITIONAL-COEXISTENCE MODE (library API) ==============================
+
+def scan_vba_projects_conditional(modules):
+    """
+    Run the optional conditional-coexistence analysis on extracted modules.
+
+    This is the single library entry point shared by the mraptor command line
+    and oleid's VBA risk indicator, so both tools always use exactly the same
+    coexistence decision.
+
+    :param modules: list of
+                    ``(subfilename, stream_path, vba_filename, vba_code)``
+                    tuples as returned by
+                    :py:meth:`oletools.olevba.VBA_Parser.extract_all_macros`.
+                    The tuples provide the project identity used to split
+                    modules into VBA projects: evidence from different
+                    projects is never combined.
+    :return: list of
+             :class:`oletools.conditional.ProjectVerdict`, one per project in
+             first-seen order.
+    """
+    # local import to avoid a circular import at module load time
+    # (conditional.py itself imports this module to reuse the regexes)
+    from oletools import conditional
+    return conditional.analyze_modules(modules)
+
+
+def reproduce_with_mraptor(verdict):
+    """
+    Materialise the active code of a conditional-mode positive and verify
+    that the *standard* MacroRaptor reproduces the suspicious verdict on it.
+
+    :param verdict: a suspicious
+                    :class:`oletools.conditional.ProjectVerdict`
+    :return: tuple ``(mraptor, active_code_all_modules)`` where ``mraptor`` is
+             a standard :class:`MacroRaptor` run on the active source; its
+             ``suspicious`` attribute must be True.
+    """
+    from oletools import conditional
+    active_code = conditional.materialize_active_code(verdict)
+    # concatenate in extraction order, the same order
+    # get_vba_code_all_modules uses:
+    joined = ''
+    for module_name in verdict._module_order:
+        joined += active_code[module_name] + '\n'
+    mraptor = MacroRaptor(joined)
+    mraptor.scan()
+    return mraptor, joined
+
+
+def format_conditional_verdict(verdict):
+    """
+    Build the human-readable, multi-line report for one conditional-mode
+    project verdict (used by the mraptor CLI).
+    """
+    from oletools import conditional
+    lines = []
+    lines.append('Project: %s' % verdict.project_name)
+    if not verdict.supported:
+        lines.append('  Result: NOT ANALYSABLE in conditional mode')
+        lines.append('  Reason: %s' % verdict.reason)
+        return '\n'.join(lines)
+    if not verdict.suspicious:
+        lines.append('  Result: Macro OK - no boolean assignment makes '
+                     'auto-exec and write/execute keywords coexist')
+        if verdict.symbols:
+            lines.append('  Unknown boolean symbols (%d): %s'
+                         % (len(verdict.symbols),
+                            ', '.join(verdict.symbols)))
+        else:
+            lines.append('  Unknown boolean symbols: none')
+        return '\n'.join(lines)
+
+    lines.append('  Result: SUSPICIOUS (conditional coexistence)')
+    assignment = verdict.assignment
+    lines.append('  Boolean assignment (%d symbol%s):'
+                 % (len(assignment), '' if len(assignment) == 1 else 's'))
+    for name in sorted(assignment):
+        lines.append('    %s = %s' % (name,
+                                      'True' if assignment[name] else 'False'))
+    lines.append('  Evidence keywords (module, original line):')
+    category_name = {'A': 'AutoExec', 'W': 'Write', 'X': 'Execute'}
+    for hit in verdict.evidence:
+        lines.append('    [%s] %-8s %s:%d  %r'
+                     % (hit.category, category_name[hit.category],
+                        hit.module, hit.line_number,
+                        hit.line_text.strip()))
+    # prove that the standard MacroRaptor reproduces the positive:
+    mraptor, _active = reproduce_with_mraptor(verdict)
+    lines.append('  Standard MacroRaptor on the active code: flags=%s '
+                 'suspicious=%s'
+                 % (mraptor.get_flags(), mraptor.suspicious))
+    return '\n'.join(lines)
+
+
 # === MAIN ====================================================================
 
 def main():
@@ -245,6 +349,16 @@ def main():
                             help="logging level debug/info/warning/error/critical (default=%default)")
     parser.add_option("-m", '--matches', action="store_true", dest="show_matches",
                       help='Show matched strings.')
+    parser.add_option("-C", '--conditional', action="store_true",
+                      dest="conditional",
+                      help='Enable the conditional-coexistence analysis: '
+                           'check whether one assignment of the unknown '
+                           'boolean symbols used in #If directives can make '
+                           'auto-exec and write/execute keywords appear '
+                           'together in the active VBA source. Only fully '
+                           'extracted VBA source is analysed; macros are not '
+                           'executed. Without this option, mraptor behaves '
+                           'exactly as before.')
 
     # TODO: add logfile option
 
@@ -257,7 +371,8 @@ def main():
         print(__doc__)
         parser.print_help()
         print('\nAn exit code is returned based on the analysis result:')
-        for result in (Result_NoMacro, Result_NotMSOffice, Result_MacroOK, Result_Error, Result_Suspicious):
+        for result in (Result_NoMacro, Result_NotMSOffice, Result_MacroOK,
+                       Result_NotAnalysable, Result_Error, Result_Suspicious):
             print(' - %d: %s' % (result.exit_code, result.name))
         sys.exit()
 
@@ -310,27 +425,65 @@ def main():
                             colors=[None, None, None, result.color])
                 continue
             if vba_parser.detect_vba_macros():
-                vba_code_all_modules = ''
-                try:
-                    vba_code_all_modules = vba_parser.get_vba_code_all_modules()
-                except Exception as e:
-                    # log.error('Error when parsing VBA macros from file %r' % full_name)
-                    result = Result_Error
-                    t.write_row([result.name, '', TYPE2TAG[vba_parser.type], full_name],
-                                colors=[result.color, None, None, None])
-                    t.write_row(['', '', '', str(e)],
-                                colors=[None, None, None, result.color])
-                    continue
-                mraptor = MacroRaptor(vba_code_all_modules)
-                mraptor.scan()
-                if mraptor.suspicious:
-                    result = Result_Suspicious
+                if options.conditional:
+                    # ---- conditional-coexistence mode ---------------------
+                    # Project identity comes straight from olevba's module
+                    # tuples; every project gets its own independent
+                    # analysis (symbols/evidence never cross projects).
+                    try:
+                        modules = vba_parser.extract_all_macros()
+                    except Exception as e:
+                        result = Result_Error
+                        t.write_row([result.name, '', TYPE2TAG[vba_parser.type], full_name],
+                                    colors=[result.color, None, None, None])
+                        t.write_row(['', '', '', str(e)],
+                                    colors=[None, None, None, result.color])
+                        continue
+                    verdicts = scan_vba_projects_conditional(modules)
+                    file_result = Result_MacroOK
+                    for verdict in verdicts:
+                        if not verdict.supported:
+                            project_result = Result_NotAnalysable
+                            flags = '---'
+                        elif verdict.suspicious:
+                            project_result = Result_Suspicious
+                            flags = verdict.flags
+                        else:
+                            project_result = Result_MacroOK
+                            flags = '---'
+                        if project_result.exit_code > file_result.exit_code:
+                            file_result = project_result
+                        project_full_name = '%s | %s' % (
+                            full_name, verdict.project_name)
+                        t.write_row([project_result.name, flags, filetype,
+                                     project_full_name],
+                                    colors=[project_result.color, None, None,
+                                            None])
+                        print(format_conditional_verdict(verdict))
+                    result = file_result
                 else:
-                    result = Result_MacroOK
-                t.write_row([result.name, mraptor.get_flags(), filetype, full_name],
-                            colors=[result.color, None, None, None])
-                if mraptor.matches and options.show_matches:
-                    t.write_row(['', '', '', 'Matches: %r' % mraptor.matches])
+                    # ---- standard MacroRaptor, unchanged behaviour --------
+                    vba_code_all_modules = ''
+                    try:
+                        vba_code_all_modules = vba_parser.get_vba_code_all_modules()
+                    except Exception as e:
+                        # log.error('Error when parsing VBA macros from file %r' % full_name)
+                        result = Result_Error
+                        t.write_row([result.name, '', TYPE2TAG[vba_parser.type], full_name],
+                                    colors=[result.color, None, None, None])
+                        t.write_row(['', '', '', str(e)],
+                                    colors=[None, None, None, result.color])
+                        continue
+                    mraptor = MacroRaptor(vba_code_all_modules)
+                    mraptor.scan()
+                    if mraptor.suspicious:
+                        result = Result_Suspicious
+                    else:
+                        result = Result_MacroOK
+                    t.write_row([result.name, mraptor.get_flags(), filetype, full_name],
+                                colors=[result.color, None, None, None])
+                    if mraptor.matches and options.show_matches:
+                        t.write_row(['', '', '', 'Matches: %r' % mraptor.matches])
             else:
                 result = Result_NoMacro
                 t.write_row([result.name, '', filetype, full_name],

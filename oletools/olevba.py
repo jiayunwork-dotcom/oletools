@@ -2727,6 +2727,9 @@ class VBA_Parser(object):
         self.vba_code_all_modules = None # to store the source code of all modules
         # list of tuples for each module: (subfilename, stream_path, vba_filename, vba_code)
         self.modules = None
+        # conditional-coexistence verdicts (oletools.conditional.ProjectVerdict),
+        # populated on demand by analyze_conditional():
+        self.conditional_verdicts = None
         # Analysis results: list of tuples (type, keyword, description) - See VBA_Scanner
         self.analysis_results = None
         # statistics for the scan summary and flags
@@ -3694,6 +3697,49 @@ class VBA_Parser(object):
 
         return self.analysis_results
 
+    def analyze_conditional(self):
+        """
+        Run MacroRaptor's optional conditional-coexistence analysis on the
+        VBA projects of this file, using the module tuples extracted here as
+        the project identity.  The actual decision logic lives in
+        :py:mod:`oletools.conditional` and is the same one used by the
+        mraptor command line and oleid's VBA risk indicator.
+
+        Only fully extractable VBA source is considered; macros are not
+        executed.  Results are cached on the instance.
+
+        :return: list of :py:class:`oletools.conditional.ProjectVerdict`,
+                 one per VBA project in first-seen order (empty list when the
+                 file contains no VBA macros)
+        """
+        # local import to avoid a circular import at module load time:
+        from oletools import conditional
+        if self.conditional_verdicts is not None:
+            return self.conditional_verdicts
+        self.conditional_verdicts = []
+        if self.detect_vba_macros():
+            # P-code/XLM pseudo-modules are filtered out inside
+            # conditional.analyze_modules() itself:
+            self.conditional_verdicts = conditional.analyze_modules(
+                self.extract_all_macros())
+        return self.conditional_verdicts
+
+    def print_conditional_analysis(self):
+        """
+        Print the per-project conditional-coexistence verdicts produced by
+        :py:meth:`analyze_conditional` (called from the CLI with
+        ``--conditional``).
+        """
+        from oletools.mraptor import format_conditional_verdict
+        verdicts = self.analyze_conditional()
+        if not verdicts:
+            return
+        print('-' * 79)
+        print('MACRORAPTOR CONDITIONAL-COEXISTENCE ANALYSIS')
+        for verdict in verdicts:
+            print(format_conditional_verdict(verdict))
+        print('')
+
 
     def reveal(self):
         # we only want printable strings:
@@ -4118,7 +4164,8 @@ class VBA_Parser_CLI(VBA_Parser):
     def process_file(self, show_decoded_strings=False,
                      display_code=True, hide_attributes=True,
                      vba_code_only=False, show_deobfuscated_code=False,
-                     deobfuscate=False, show_pcode=False, no_xlm=False):
+                     deobfuscate=False, show_pcode=False, no_xlm=False,
+                     conditional=False):
         """
         Process a single file
 
@@ -4223,6 +4270,10 @@ class VBA_Parser_CLI(VBA_Parser):
                 if not vba_code_only:
                     # analyse the code from all modules at once:
                     self.print_analysis(show_decoded_strings, deobfuscate)
+                if conditional:
+                    # MacroRaptor conditional-coexistence analysis, driven by
+                    # the project identity olevba extracted itself:
+                    self.print_conditional_analysis()
                 if show_deobfuscated_code:
                     print('MACRO SOURCE CODE WITH DEOBFUSCATED VBA STRINGS (EXPERIMENTAL):\n\n')
                     print(self.reveal())
@@ -4318,7 +4369,8 @@ class VBA_Parser_CLI(VBA_Parser):
         return result
 
 
-    def process_file_triage(self, show_decoded_strings=False, deobfuscate=False, no_xlm=False):
+    def process_file_triage(self, show_decoded_strings=False, deobfuscate=False,
+                            no_xlm=False, conditional=False):
         """
         Process a file in triage mode, showing only summary results on one line.
         """
@@ -4347,6 +4399,10 @@ class VBA_Parser_CLI(VBA_Parser):
 
             line = '%-12s %s' % (flags, self.filename)
             print(line)
+            if conditional:
+                # the per-project conditional report is printed after the
+                # one-line triage summary, using the shared library decision
+                self.print_conditional_analysis()
         except Exception as exc:
             # display the exception with full stack trace for debugging only
             log.debug('Error processing file %s (%s)' % (self.filename, exc),
@@ -4438,6 +4494,15 @@ def parse_args(cmd_line_args=None):
                         help='Disable extraction and analysis of pcode')
     parser.add_argument('--no-xlm', dest="no_xlm", action="store_true", default=False,
                             help="Do not extract XLM Excel macros. This may speed up analysis of large files.")
+    parser.add_argument('-C', '--conditional', dest="conditional",
+                        action="store_true", default=False,
+                        help="Enable MacroRaptor's conditional-coexistence "
+                             "analysis: use the extracted project identity "
+                             "and #If branch conditions to check whether one "
+                             "boolean assignment can make auto-exec and "
+                             "write/execute keywords coexist in the active "
+                             "VBA source. The standard keyword analysis is "
+                             "still shown; this adds a per-project verdict.")
 
     options = parser.parse_args(cmd_line_args)
 
@@ -4481,11 +4546,13 @@ def process_file(filename, data, container, options, crypto_nesting=0):
                          hide_attributes=options.hide_attributes, vba_code_only=options.vba_code_only,
                          show_deobfuscated_code=options.show_deobfuscated_code,
                          deobfuscate=options.deobfuscate, show_pcode=options.show_pcode,
-                                    no_xlm=options.no_xlm)
+                                    no_xlm=options.no_xlm,
+                                    conditional=options.conditional)
         elif options.output_mode == 'triage':
             # summarized output for triage:
             vba_parser.process_file_triage(show_decoded_strings=options.show_decoded_strings,
-                                           deobfuscate=options.deobfuscate, no_xlm=options.no_xlm)
+                                           deobfuscate=options.deobfuscate, no_xlm=options.no_xlm,
+                                           conditional=options.conditional)
         elif options.output_mode == 'json':
             print_json(
                 vba_parser.process_file_json(show_decoded_strings=options.show_decoded_strings,

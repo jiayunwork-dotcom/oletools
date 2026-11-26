@@ -213,7 +213,7 @@ class OleID(object):
     of the `check_` functions to just get a specific piece of info.
     """
 
-    def __init__(self, filename=None, data=None):
+    def __init__(self, filename=None, data=None, conditional=False):
         """
         Create an OleID object
 
@@ -227,9 +227,16 @@ class OleID(object):
 
         If filename is given, only :py:meth:`OleID.check` opens the file. Other
         functions will return None
+
+        :param bool conditional: when True, the VBA risk indicator is computed
+            with MacroRaptor's conditional-coexistence analysis (the exact
+            same decision as ``mraptor --conditional``) instead of the plain
+            keyword scan. Defaults to False, in which case behaviour is
+            unchanged.
         """
         if filename is None and data is None:
             raise ValueError('OleID requires either a file path or file data, or both')
+        self.conditional = conditional
         self.file_on_disk = False  # True = file on disk / False = file in memory
         if data is None:
             self.file_on_disk = True  # useful for some check that don't work in memory
@@ -438,14 +445,49 @@ class OleID(object):
                 vba_indicator.value = 'Yes'
                 vba_indicator.risk = RISK.MEDIUM
                 vba_indicator.description = 'This file contains VBA macros. No suspicious keyword was found. Use olevba and mraptor for more info.'
-                # check code with mraptor
-                vba_code = vba_parser.get_vba_code_all_modules()
-                m = mraptor.MacroRaptor(vba_code)
-                m.scan()
-                if m.suspicious:
-                    vba_indicator.value = 'Yes, suspicious'
-                    vba_indicator.risk = RISK.HIGH
-                    vba_indicator.description = 'This file contains VBA macros. Suspicious keywords were found. Use olevba and mraptor for more info.'
+                if self.conditional:
+                    # conditional-coexistence mode: the VBA risk is driven by
+                    # the same shared library decision as mraptor --conditional
+                    verdicts = mraptor.scan_vba_projects_conditional(
+                        vba_parser.extract_all_macros())
+                    suspicious_projects = [v for v in verdicts
+                                           if v.supported and v.suspicious]
+                    unsupported = [v for v in verdicts if not v.supported]
+                    if suspicious_projects:
+                        vba_indicator.value = 'Yes, suspicious'
+                        vba_indicator.risk = RISK.HIGH
+                        names = '; '.join(v.project_name
+                                          for v in suspicious_projects)
+                        vba_indicator.description = (
+                            'This file contains VBA macros. The conditional-'
+                            'coexistence analysis found a boolean assignment '
+                            'where auto-exec and write/execute keywords coexist '
+                            'in the active source of project(s): %s. Use '
+                            'mraptor --conditional for the assignment and '
+                            'evidence lines.' % names)
+                    elif unsupported:
+                        # do not downgrade to a reassuring "no suspicious
+                        # keyword" message: the mode cannot decide here
+                        vba_indicator.value = 'Yes, not analysable'
+                        vba_indicator.risk = RISK.UNKNOWN
+                        names = '; '.join('%s (%s)' % (v.project_name,
+                                                       v.reason)
+                                          for v in unsupported)
+                        vba_indicator.description = (
+                            'This file contains VBA macros that cannot be '
+                            'analysed in conditional mode: %s. Use mraptor '
+                            '--conditional for details.' % names)
+                    # else: supported, not suspicious -> keep MEDIUM / Yes
+                else:
+                    # standard check, unchanged behaviour:
+                    # check code with mraptor
+                    vba_code = vba_parser.get_vba_code_all_modules()
+                    m = mraptor.MacroRaptor(vba_code)
+                    m.scan()
+                    if m.suspicious:
+                        vba_indicator.value = 'Yes, suspicious'
+                        vba_indicator.risk = RISK.HIGH
+                        vba_indicator.description = 'This file contains VBA macros. Suspicious keywords were found. Use olevba and mraptor for more info.'
         except Exception as e:
             vba_indicator.risk = RISK.ERROR
             vba_indicator.value = 'Error'
@@ -521,6 +563,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('input', type=str, nargs='*', metavar='FILE',
                         help='Name of files to process')
+    parser.add_argument('-C', '--conditional', action='store_true',
+                        help='Drive the VBA macro risk indicator with '
+                             "MacroRaptor's conditional-coexistence analysis "
+                             '(same decision as "mraptor --conditional"): a '
+                             'project is flagged suspicious only when one '
+                             'boolean assignment of its #If symbols makes '
+                             'auto-exec and write/execute keywords coexist in '
+                             'the active source.')
     # parser.add_argument('-o', '--ole', action='store_true', dest='ole',
     #                   help='Parse an OLE file (e.g. Word, Excel) to look for '
     #                        'SWF in each stream')
@@ -536,7 +586,7 @@ def main():
 
     for filename in args.input:
         print('Filename:', filename)
-        oleid = OleID(filename)
+        oleid = OleID(filename, conditional=args.conditional)
         indicators = oleid.check()
 
         table = tablestream.TableStream([20, 20, 10, 26],
