@@ -850,6 +850,52 @@ def sanitize_filename(filename, replacement='_', max_length=200):
     return sane_fname
 
 
+def process_file_embeddings(filename, data):
+    """Analyse embedded objects recursively and print the RTF object view.
+
+    This is the rtfobj view of the recursive embedded-object analysis (see
+    oletools.embeddings): the objects reported here are the very same
+    occurrences that oleobj's member/stream enumeration and OleID's summary
+    use - one shared occurrence identity, no separate scanner. Read-only:
+    nothing is saved to disk.
+    """
+    # imported here to avoid a circular import at module level
+    # (oletools.embeddings reuses rtfobj's RtfObjParser for recognition)
+    from oletools import embeddings
+    if data is None:
+        data = open(filename, 'rb').read()
+    report = embeddings.analyze_bytes(data, label=filename)
+    print('='*79)
+    print('File: %r - size: %d bytes' % (filename, len(data)))
+    print(report.format_tree())
+    # details for the RTF \objdata objects, from the same graph (no re-parse)
+    for occ in report:
+        if occ.content.kind != embeddings.KIND_OLE1:
+            continue
+        meta = occ.content.meta
+        print('occurrence #%d: RTF \\objdata object at %s'
+              % (occ.id, report.format_chain(occ.id)))
+        if occ.content.status == embeddings.STATUS_UNFINISHED:
+            print('  UNFINISHED: %s' % occ.content.error)
+            continue
+        print('  format_id: %s, class name: %r, data size: %s'
+              % (meta.get('format_id'), meta.get('class_name'),
+                 meta.get('data_size')))
+        # if the object is an OLE Package, its payload is the child:
+        for child in occ.children:
+            child_meta = child.content.meta
+            if child.content.kind == embeddings.KIND_OLEPKG:
+                print(u'  OLE Package: Filename = "%s", Source path = "%s", '
+                      'Temp path = "%s"'
+                      % (child_meta.get('filename'),
+                         child_meta.get('src_path'),
+                         child_meta.get('temp_path')))
+            if child.content.status == embeddings.STATUS_UNFINISHED:
+                print('  child #%d UNFINISHED: %s'
+                      % (child.id, child.content.error))
+    print(report.format_summary())
+
+
 def process_file(container, filename, data, output_dir=None, save_object=False):
     if output_dir:
         if not os.path.isdir(output_dir):
@@ -1044,6 +1090,9 @@ def main():
     #     help='Filename to be used when saving an object to a file.')
     parser.add_option("-d", type="str", dest="output_dir",
         help='use specified directory to save output files.', default=None)
+    parser.add_option("--embeddings", action="store_true", dest="embeddings",
+        help='analyse embedded objects recursively and print their source '
+             'graph (read-only: nothing is saved to disk).', default=False)
     # parser.add_option("--pkg", action="store_true", dest="save_pkg",
     #     help='Save OLE Package binary data of extracted objects (file embedded into an OLE Package).')
     # parser.add_option("--ole", action="store_true", dest="save_ole",
@@ -1075,6 +1124,10 @@ def main():
         zip_password=options.zip_password, zip_fname=options.zip_fname):
         # ignore directory names stored in zip files:
         if container and filename.endswith('/'):
+            continue
+        if options.embeddings:
+            # recursive source-graph mode: read-only, nothing is saved
+            process_file_embeddings(filename, data)
             continue
         process_file(container, filename, data, output_dir=options.output_dir,
                      save_object=options.save_object)

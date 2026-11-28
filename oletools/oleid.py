@@ -213,7 +213,8 @@ class OleID(object):
     of the `check_` functions to just get a specific piece of info.
     """
 
-    def __init__(self, filename=None, data=None, conditional=False):
+    def __init__(self, filename=None, data=None, conditional=False,
+                 embeddings=False):
         """
         Create an OleID object
 
@@ -233,10 +234,18 @@ class OleID(object):
             same decision as ``mraptor --conditional``) instead of the plain
             keyword scan. Defaults to False, in which case behaviour is
             unchanged.
+        :param bool embeddings: when True, additionally run the recursive
+            embedded-object analysis (see :mod:`oletools.embeddings`) and add
+            the 'embedded_objects' and 'embedded_unfinished' indicators. The
+            resulting report is available as :py:attr:`embedding_report`.
+            Defaults to False, in which case behaviour is unchanged.
         """
         if filename is None and data is None:
             raise ValueError('OleID requires either a file path or file data, or both')
         self.conditional = conditional
+        self.embeddings_enabled = embeddings
+        #: report of the recursive embedded-object analysis, if enabled
+        self.embedding_report = None
         self.file_on_disk = False  # True = file on disk / False = file in memory
         if data is None:
             self.file_on_disk = True  # useful for some check that don't work in memory
@@ -307,6 +316,8 @@ class OleID(object):
         self.check_external_relationships()
         self.check_object_pool()
         self.check_flash()
+        if self.embeddings_enabled:
+            self.check_embeddings()
         if self.ole is not None:
             self.ole.close()
         return self.indicators
@@ -548,17 +559,91 @@ class OleID(object):
             flash.risk = RISK.MEDIUM
         return flash
 
+    def check_embeddings(self):
+        """
+        Run the recursive embedded-object analysis and summarize it.
+
+        Uses :func:`oletools.embeddings.analyze_bytes`, so the source chains
+        and completion states reported here are the very same ones that
+        oleobj/rtfobj enumerate in their embeddings mode: one occurrence
+        identity shared by all three tools. The full report is kept in
+        :py:attr:`embedding_report`.
+
+        :returns: tuple of 2 :py:class:`Indicator`s (embedded object count,
+                  unfinished embedded container count)
+        """
+        from oletools import embeddings as embeddings_mod
+        label = self.filename if isinstance(self.filename, str) else None
+        self.embedding_report = embeddings_mod.analyze_bytes(self.data,
+                                                             label=label)
+        summary = self.embedding_report.summary
+        n_objects = summary['embedded_objects']
+        if n_objects:
+            obj_description = (
+                'Found %d embedded object occurrence(s) in %d container(s). '
+                'Use "oleobj --embeddings" for the full source graph.'
+                % (n_objects, summary['containers']))
+            obj_risk = RISK.LOW
+        else:
+            obj_description = 'No embedded objects found.'
+            obj_risk = RISK.NONE
+        obj_indicator = Indicator('embedded_objects', n_objects, _type=int,
+                                  name='Embedded Objects',
+                                  description=obj_description,
+                                  risk=obj_risk, hide_if_false=False)
+        self.indicators.append(obj_indicator)
+        unfinished = summary['unfinished']
+        n_unfinished = len(unfinished)
+        if n_unfinished:
+            first = unfinished[0]
+            first_chain = self.embedding_report.format_chain(
+                first['occurrence'])
+            unfin_description = (
+                '%d embedded container(s) are incomplete (damaged, truncated'
+                ' or encrypted). First: %s (%s).'
+                % (n_unfinished, first_chain, first['error']))
+            unfin_risk = RISK.MEDIUM
+        else:
+            unfin_description = ('All recognized embedded containers were '
+                                 'parsed completely.')
+            unfin_risk = RISK.NONE
+        unfin_indicator = Indicator('embedded_unfinished', n_unfinished,
+                                    _type=int,
+                                    name='Unfinished embedded containers',
+                                    description=unfin_description,
+                                    risk=unfin_risk, hide_if_false=False)
+        self.indicators.append(unfin_indicator)
+        return obj_indicator, unfin_indicator
+
 
 #=== MAIN =================================================================
 
+def _indicator_to_dict(indicator):
+    """JSON-serializable view of one Indicator."""
+    value = indicator.value
+    if isinstance(value, bytes):
+        value = value.decode('utf-8', errors='replace')
+    return {
+        'id': indicator.id,
+        'name': indicator.name,
+        'value': value,
+        'type': indicator.type.__name__,
+        'risk': indicator.risk,
+        'description': indicator.description,
+    }
+
+
 def main():
     """Called when running this file as script. Shows all info on input file."""
-    # print banner with version
-    print('oleid %s - http://decalage.info/oletools' % __version__)
-    print('THIS IS WORK IN PROGRESS - Check updates regularly!')
-    print('Please report any issue at '
-          'https://github.com/decalage2/oletools/issues')
-    print('')
+    # in JSON mode, keep stdout clean for the JSON document (no banner)
+    json_mode = '--json' in sys.argv
+    if not json_mode:
+        # print banner with version
+        print('oleid %s - http://decalage.info/oletools' % __version__)
+        print('THIS IS WORK IN PROGRESS - Check updates regularly!')
+        print('Please report any issue at '
+              'https://github.com/decalage2/oletools/issues')
+        print('')
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('input', type=str, nargs='*', metavar='FILE',
@@ -571,6 +656,16 @@ def main():
                              'boolean assignment of its #If symbols makes '
                              'auto-exec and write/execute keywords coexist in '
                              'the active source.')
+    parser.add_argument('-j', '--json', action='store_true',
+                        help='Output the results as a JSON document instead '
+                             'of the usual text table.')
+    parser.add_argument('-e', '--embeddings', action='store_true',
+                        help='Additionally run the recursive embedded-object '
+                             'analysis (see oletools.embeddings): adds the '
+                             '"Embedded Objects" and "Unfinished embedded '
+                             'containers" indicators, and an "embeddings" '
+                             'section with the full source graph in JSON '
+                             'mode. Read-only, nothing is extracted.')
     # parser.add_argument('-o', '--ole', action='store_true', dest='ole',
     #                   help='Parse an OLE file (e.g. Word, Excel) to look for '
     #                        'SWF in each stream')
@@ -582,13 +677,27 @@ def main():
         parser.print_help()
         return
 
-    log_helper.enable_logging()
+    if not args.json:
+        log_helper.enable_logging()
 
+    results = []
     for filename in args.input:
-        print('Filename:', filename)
-        oleid = OleID(filename, conditional=args.conditional)
+        oleid = OleID(filename, conditional=args.conditional,
+                      embeddings=args.embeddings)
         indicators = oleid.check()
 
+        if args.json:
+            entry = {
+                'filename': filename,
+                'indicators': [_indicator_to_dict(indicator)
+                               for indicator in indicators],
+            }
+            if args.embeddings and oleid.embedding_report is not None:
+                entry['embeddings'] = oleid.embedding_report.to_dict()
+            results.append(entry)
+            continue
+
+        print('Filename:', filename)
         table = tablestream.TableStream([20, 20, 10, 26],
                                         header_row=['Indicator', 'Value', 'Risk', 'Description'],
                                         style=tablestream.TableStyleSlimSep)
@@ -599,6 +708,11 @@ def main():
                 table.write_row((indicator.name, indicator.value, indicator.risk, indicator.description),
                                 colors=(color, color, color, None))
         table.close()
+
+    if args.json:
+        import json
+        document = results[0] if len(results) == 1 else results
+        print(json.dumps(document, indent=2, sort_keys=True))
 
 if __name__ == '__main__':
     main()

@@ -833,6 +833,49 @@ def find_customUI(xml_parser):
             yield customui_onload
 
 
+def process_file_embeddings(filename, data):
+    """Analyse embedded objects recursively and print the source graph.
+
+    This is the oleobj view of the recursive embedded-object analysis (see
+    oletools.embeddings): it enumerates the OOXML members and OLE streams of
+    the input and of every embedded container, and prints each occurrence
+    with its full container chain. Read-only: unlike process_file, nothing
+    is extracted to disk.
+
+    :returns: tuple (found_objects, had_unfinished) used to compute the
+              command-line return value
+    """
+    # imported here to avoid a circular import at module level
+    # (oletools.embeddings reuses oleobj's OleNativeStream/OleObject)
+    from oletools import embeddings
+    if data is None:
+        with open(filename, 'rb') as handle:
+            data = handle.read()
+    report = embeddings.analyze_bytes(data, label=filename)
+    print('-'*79)
+    print('File: %r' % filename)
+    print(report.format_tree())
+    # details for OLE Package occurrences, from the same graph (no re-parse):
+    for occ in report:
+        if occ.content.kind not in (embeddings.KIND_OLE10NATIVE,
+                                    embeddings.KIND_OLEPKG):
+            continue
+        meta = occ.content.meta
+        print('occurrence #%d: OLE Package at %s'
+              % (occ.id, report.format_chain(occ.id)))
+        if meta.get('is_link'):
+            print('  linked object, not embedded - no payload')
+            continue
+        print(u'  Filename = "%s"' % meta.get('filename'))
+        print(u'  Source path = "%s"' % meta.get('src_path'))
+        print(u'  Temp path = "%s"' % meta.get('temp_path'))
+        if occ.content.status == embeddings.STATUS_UNFINISHED:
+            print('  UNFINISHED: %s' % occ.content.error)
+    print(report.format_summary())
+    summary = report.summary
+    return summary['embedded_objects'] > 0, bool(summary['unfinished'])
+
+
 def process_file(filename, data, output_dir=None):
     """ find embedded objects in given file
 
@@ -842,8 +885,7 @@ def process_file(filename, data, output_dir=None):
 
     If output_dir is given and does not exist, it is created. If it is not
     given, data is saved to same directory as the input file.
-    """
-    # sanitize filename, leave space for embedded filename part
+    """    # sanitize filename, leave space for embedded filename part
     sane_fname = sanitize_filename(filename, max_len=MAX_FILENAME_LENGTH-5) or\
         'NONAME'
     if output_dir:
@@ -997,6 +1039,10 @@ def main(cmd_line_args=None):
                         default=DEFAULT_LOG_LEVEL,
                         help='logging level debug/info/warning/error/critical '
                              '(default=%(default)s)')
+    parser.add_argument('--embeddings', action="store_true",
+                        help='analyse embedded objects recursively and print '
+                             'their source graph (read-only: nothing is '
+                             'extracted to disk).')
     parser.add_argument('input', nargs='*', type=existing_file, metavar='FILE',
                         help='Office files to parse (same as -i)')
 
@@ -1040,6 +1086,13 @@ def main(cmd_line_args=None):
                              zip_fname=options.zip_fname):
         # ignore directory names stored in zip files:
         if container and filename.endswith('/'):
+            continue
+        if options.embeddings:
+            # recursive source-graph mode: read-only, nothing is dumped
+            found_objects, had_unfinished = \
+                process_file_embeddings(filename, data)
+            any_did_dump |= found_objects
+            any_err_stream |= had_unfinished
             continue
         err_stream, err_dumping, did_dump = \
             process_file(filename, data, options.output_dir)
